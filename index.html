@@ -152,6 +152,23 @@ svg.ov .obj{cursor:move;touch-action:none;pointer-events:auto}
   #printArea .pp:last-child{break-after:auto;page-break-after:auto}
   #printArea img{max-width:100%;max-height:100%;object-fit:contain;display:block}
 }
+
+/* ドライブ */
+.crumb{font-size:13px;margin:8px 0;display:flex;flex-wrap:wrap;align-items:center;gap:2px}
+.crumb button{border:0;background:none;color:var(--acc);padding:4px 2px;font-weight:600}
+.dlist{max-height:52dvh;overflow:auto;border:1px solid var(--line);border-radius:12px;margin:6px 0}
+.ditem{display:flex;align-items:center;gap:10px;width:100%;border:0;border-bottom:1px solid var(--line);background:#fff;padding:10px 12px;text-align:left;min-height:52px}
+.ditem:last-child{border-bottom:0}
+.ditem.on{background:#eef4ff}
+.dic{width:38px;height:38px;border-radius:9px;background:var(--acc2);color:var(--acc);display:grid;place-items:center;font-size:12px;font-weight:700;flex:none}
+.dnm{flex:1;overflow:hidden}.dnm small{display:block;color:var(--sub);font-size:12px}
+.dgo{font-size:22px;color:var(--sub)}
+.dck{width:24px;height:24px;border-radius:50%;border:2px solid #9aa4af;display:grid;place-items:center;color:#fff;font-size:14px;flex:none}
+.ditem.on .dck{background:var(--sel);border-color:var(--sel)}
+.dlist .hint,.dlist .msg{margin:12px}
+.gsec{border-top:1px solid var(--line);margin-top:14px;padding-top:10px}
+.gtt{font-weight:700;margin-bottom:4px}
+.gbtn{background:#e8f0fe;border-color:#c6dafc;color:#174ea6}
 </style>
 </head>
 <body>
@@ -172,8 +189,9 @@ svg.ov .obj{cursor:move;touch-action:none;pointer-events:auto}
   <section class="start" id="start">
     <div class="box">
       <h1>PDF編集</h1>
-      <p class="lead">ページの並べ替え・結合・分割、文字や手書き・ハンコの書き込み、入力欄への記入とサインができます。ファイルはこの端末の中だけで処理し、どこにも送りません。</p>
+      <p class="lead">ページの並べ替え・結合・分割、文字や手書き・ハンコの書き込み、入力欄への記入とサインができます。ファイルはこの端末の中だけで処理します。Googleドライブを使う時だけ、ご自分のドライブとやり取りします。</p>
       <button class="big main" id="sOpen"><span class="bi"><svg class="i" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M12 18v-6M9 15l3-3 3 3"/></svg></span><span><b>PDFを開く</b><span>いくつか選ぶと1つにまとめます。写真・画像も使えます</span></span></button>
+      <button class="big" id="sDrive"><span class="bi"><svg class="i" viewBox="0 0 24 24"><path d="M8 3h8l6 10-4 7H6l-4-7z"/><path d="M8 3l6 10H2M16 3l-6 10 4 7"/></svg></span><span><b>Googleドライブから開く</b><span>ドライブのフォルダからPDFを選びます</span></span></button>
       <button class="big" id="sResume" hidden><span class="bi"><svg class="i" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg></span><span><b>前回の続き</b><span id="sResumeInfo"></span></span></button>
       <button class="big" id="sBlank"><span class="bi"><svg class="i" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M12 9v6M9 12h6"/></svg></span><span><b>白紙から始める</b><span>A4の白いページに書き込みます</span></span></button>
       <ul class="feat">

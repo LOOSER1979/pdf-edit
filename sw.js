@@ -1,5 +1,5 @@
 // PDF編集：電波がなくても開けるようにする
-const SHELL = 'pdfhen-v2';
+const SHELL = 'pdfhen-v3';
 const CORE = ['./', './index.html', './app.js', './save.js', './stamps.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png',
   './lib/pdf.min.mjs', './lib/pdf.worker.min.mjs', './lib/pdf-lib.min.js', './lib/fontkit.umd.min.js', './lib/Sortable.min.js', './lib/jszip.min.js',
   './fonts/MPLUS1p-Regular.ttf'];

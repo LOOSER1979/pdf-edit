@@ -97,15 +97,16 @@ async function fileToPdf(f) {
   throw new Error(`「${f.name}」はPDFでも画像でもないので開けません`);
 }
 
-async function importFiles(files, append) {
+async function importFiles(files, append, metas) {
   files = [...files]; if (!files.length) return;
   busy('読み込んでいます…');
   const add = [];
   try {
-    for (const f of files) {
+    for (const [fi, f] of files.entries()) {
       try {
         const { bytes, name } = await fileToPdf(f);
         const id = await addDocBytes(bytes, name);
+        if (metas && metas[fi]) S.docs[id].drive = metas[fi];
         for (let i = 0; i < S.docs[id].n; i++) add.push({ key: uid('p'), doc: id, idx: i, rot: 0, objs: [] });
         if (S.docs[id].enc) toast(`「${name}」は保護されたPDFです。保存する時はページを画像にして作り直します`, 4500);
       } catch (e) { if (e?.name !== 'PasswordException') toast(e.message || `「${f.name}」を開けませんでした`, 4000); }
@@ -122,6 +123,7 @@ async function importFiles(files, append) {
   } else {
     U.stack = []; U.redo = []; updUndo();
     S.pages = add; S.forms = {}; S.sel = null; S.selPages.clear(); S.zoom = 1;
+    S.driveTarget = metas && files.length === 1 && metas[0] && /\.pdf$/i.test(metas[0].name) ? { ...metas[0] } : null;
     S.name = files.length > 1 ? baseName(files[0].name) + 'ほか' : baseName(files[0].name);
     showDocUI();
   }
@@ -1001,7 +1003,7 @@ $('pDel').onclick = () => {
 };
 $('pExtract').onclick = () => { const ps = S.pages.filter(p => S.selPages.has(p.key)); openSave(ps, `${S.name}_抜き出し`); };
 $('pSplit').onclick = openSplit;
-$('pAdd').onclick = () => openFiles(true);
+$('pAdd').onclick = () => openAddChoice();
 $('pBlank').onclick = async () => {
   let at = S.pages.length;
   if (S.selPages.size) at = Math.max(...S.pages.map((p, i) => S.selPages.has(p.key) ? i : -1)) + 1;
@@ -1080,22 +1082,24 @@ function openSave(pages = S.pages, defName = S.name + '_編集') {
     const dl = h('button', { class: 'btn pri wide', disabled: '' }, 'ダウンロード');
     const sh = h('button', { class: 'btn wide', disabled: '' }, '共有（メール・ファイルに保存・LINEなど）');
     sh.hidden = !canShareFiles();
-    pan.append(h('label', { class: 'f' }, 'ファイル名'), nm, flRow, st, dl, sh,
-      h('p', { class: 'hint' }, '元のPDFはそのまま残ります。ここで作ったPDFは新しいファイルとして保存されます。'));
-    let result = null, ver = 0;
+    const dv = h('div', { class: 'drv' });
+    pan.append(h('label', { class: 'f' }, 'ファイル名'), nm, flRow, st, dl, sh, dv,
+      h('p', { class: 'hint' }, 'ダウンロード・共有では、元のPDFはそのまま残り、新しいファイルができます。'));
+    let result = null, ver = 0, drvUi = null;
     const build = async () => {
-      const my = ++ver; result = null; dl.disabled = sh.disabled = true; st.className = 'hint'; st.textContent = '作っています…';
+      const my = ++ver; result = null; dl.disabled = sh.disabled = true; drvUi?.ready(false); st.className = 'hint'; st.textContent = '作っています…';
       try {
         const r = await makeBytes(pages, fl.checked);
         if (my !== ver) return;
         result = r;
         st.className = 'ok';
         st.textContent = `できました（${pages.length}ページ・${(r.bytes.length / 1024 / 1024).toFixed(r.bytes.length > 1048576 ? 1 : 2)}MB）` + (r.notes.length ? '　' + r.notes.join('。') : '');
-        dl.disabled = sh.disabled = false;
+        dl.disabled = sh.disabled = false; drvUi.ready(true);
       } catch (e) { console.error(e); if (my !== ver) return; st.className = 'msg'; st.textContent = '保存用のPDFを作れませんでした：' + (e.message || e); }
     };
     fl.onchange = build;
     const fname = () => safeName(nm.value) + '.pdf';
+    drvUi = driveSaveUi(dv, pages, () => result, fname, () => nm.value, v => { nm.value = v; });
     dl.onclick = () => { if (!result) return; download(new Blob([result.bytes], { type: 'application/pdf' }), fname()); toast('保存しました'); };
     sh.onclick = async () => {
       if (!result) return;
@@ -1239,6 +1243,288 @@ function openSplit() {
   });
 }
 
+
+// ───────── Googleドライブ ─────────
+// ブラウザだけでGoogleにログインし（トークン方式）、ドライブのAPIと直接やり取りする。PDFはほかへは送らない。
+const G = (() => {
+  const CLIENT_ID = '926491733115-61j55tki0j59b2sc3q0o86hd881tvuat.apps.googleusercontent.com';
+  const SCOPE = 'https://www.googleapis.com/auth/drive';
+  const API = 'https://www.googleapis.com/drive/v3', UP = 'https://www.googleapis.com/upload/drive/v3';
+  const REDIRECT = new URL('./', location.href).href;
+  const KEY = 'pdfhen.gtok';
+  const standalone = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+  let tc = null, gisP = null;
+  const read = () => { try { const t = JSON.parse(localStorage.getItem(KEY) || 'null'); return t && t.exp > Date.now() + 60000 ? t : null; } catch (e) { return null; } };
+  const write = t => { try { localStorage.setItem(KEY, JSON.stringify(t)); } catch (e) { /* */ } };
+  const loadGis = () => gisP || (gisP = new Promise((ok, ng) => {
+    if (window.google?.accounts?.oauth2) return ok();
+    const sc = document.createElement('script'); sc.src = 'https://accounts.google.com/gsi/client'; sc.async = true;
+    sc.onload = () => ok(); sc.onerror = () => { gisP = null; ng(new Error('Googleのログイン部品を読み込めませんでした（電波を確かめてください）')); };
+    document.head.append(sc);
+  }));
+  const hintEmail = () => localStorage.getItem('pdfhen.gmail') || '';
+  function redirectLogin(after) {
+    const state = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    localStorage.setItem('pdfhen.gstate', state);
+    localStorage.setItem('pdfhen.gafter', JSON.stringify(after || null));
+    const q = new URLSearchParams({ client_id: CLIENT_ID, redirect_uri: REDIRECT, response_type: 'token', scope: SCOPE, include_granted_scopes: 'true', state, prompt: hintEmail() ? '' : 'select_account' });
+    if (hintEmail()) q.set('login_hint', hintEmail());
+    const go = () => { location.href = 'https://accounts.google.com/o/oauth2/v2/auth?' + q.toString(); };
+    S.pages.length ? persist().then(go, go) : go();
+  }
+  const api = {
+    token: () => read()?.at || null,
+    email: () => read()?.email || hintEmail() || '',
+    standalone,
+    preload() { if (!standalone()) loadGis().catch(() => {}); },
+    // ボタンを押した時に呼ぶ（ログインの窓は押した時しか開けないため）
+    login(after) {
+      const t = read(); if (t) return Promise.resolve(t.at);
+      // ホーム画面に追加したアプリの時と、ログインの部品がまだ無い時は、Googleの画面へ移ってログインして戻る
+      if (standalone() || !window.google?.accounts?.oauth2) { redirectLogin(after); return new Promise(() => {}); }
+      return new Promise((ok, ng) => {
+        try {
+          if (!tc) tc = google.accounts.oauth2.initTokenClient({ client_id: CLIENT_ID, scope: SCOPE, callback: () => {}, error_callback: () => {} });
+          tc.callback = async r => {
+            if (r.error) { ng(new Error(r.error === 'access_denied' ? 'ドライブの使用が許可されませんでした' : 'ログインできませんでした（' + r.error + '）')); return; }
+            const t = { at: r.access_token, exp: Date.now() + (+r.expires_in || 3600) * 1000 };
+            write(t); await api.whoami(); ok(t.at);
+          };
+          tc.error_callback = e => ng(new Error(e?.type === 'popup_closed' ? 'ログインの窓が閉じられました' : e?.type === 'popup_failed_to_open' ? 'ログインの窓を開けませんでした。ポップアップを許可してください' : 'ログインできませんでした'));
+          tc.requestAccessToken({ prompt: hintEmail() ? '' : 'select_account', hint: hintEmail() || undefined });
+        } catch (e) { ng(e); }
+      });
+    },
+    async whoami() {
+      try {
+        const j = await api.get('/about?fields=user(emailAddress,displayName)');
+        const t = read(); if (t) { t.email = j.user?.emailAddress || ''; write(t); }
+        if (j.user?.emailAddress) localStorage.setItem('pdfhen.gmail', j.user.emailAddress);
+      } catch (e) { /* */ }
+    },
+    logout() {
+      const t = read(); localStorage.removeItem(KEY);
+      try { if (t && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(t.at, () => {}); } catch (e) { /* */ }
+    },
+    async fetch(url, opt = {}) {
+      const t = read(); if (!t) { const e = new Error('ログインが切れました。もう一度ボタンを押してください'); e.auth = true; throw e; }
+      const r = await fetch(url.startsWith('http') ? url : API + url, { ...opt, headers: { ...(opt.headers || {}), Authorization: 'Bearer ' + t.at } });
+      if (r.status === 401) { localStorage.removeItem(KEY); const e = new Error('ログインが切れました。もう一度ボタンを押してください'); e.auth = true; throw e; }
+      if (!r.ok) { let m = ''; try { m = (await r.json()).error?.message || ''; } catch (e) { /* */ } throw new Error(`ドライブとのやり取りに失敗しました（${r.status}${m ? '：' + m : ''}）`); }
+      return r;
+    },
+    async get(path) { return (await api.fetch(path)).json(); },
+    async list(q, { order = 'folder,name_natural', page = '' } = {}) {
+      const p = new URLSearchParams({ q, fields: 'nextPageToken,files(id,name,mimeType,modifiedTime,size,parents,shortcutDetails)', orderBy: order, pageSize: '200', supportsAllDrives: 'true', includeItemsFromAllDrives: 'true' });
+      if (page) p.set('pageToken', page);
+      return api.get('/files?' + p.toString());
+    },
+    async meta(id) { return api.get(`/files/${encodeURIComponent(id)}?fields=id,name,parents,mimeType&supportsAllDrives=true`); },
+    async download(id) { return (await api.fetch(`/files/${encodeURIComponent(id)}?alt=media&supportsAllDrives=true`)).blob(); },
+    async create(bytes, name, folderId) {
+      const b = 'pdfhen' + Math.random().toString(36).slice(2);
+      const meta = { name, mimeType: 'application/pdf', parents: [folderId || 'root'] };
+      const body = new Blob([`--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n--${b}\r\nContent-Type: application/pdf\r\n\r\n`, bytes, `\r\n--${b}--`]);
+      return (await api.fetch(UP + '/files?uploadType=multipart&supportsAllDrives=true&fields=id,name,parents', { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + b }, body })).json();
+    },
+    async overwrite(id, bytes) {
+      return (await api.fetch(UP + `/files/${encodeURIComponent(id)}?uploadType=media&supportsAllDrives=true&fields=id,name,parents`, { method: 'PATCH', headers: { 'Content-Type': 'application/pdf' }, body: new Blob([bytes], { type: 'application/pdf' }) })).json();
+    },
+    // ログイン（別の画面へ行く方式）から戻った時
+    init() {
+      const hs = new URLSearchParams(location.hash.slice(1));
+      if (hs.get('access_token') || hs.get('error')) {
+        const ok = hs.get('state') && hs.get('state') === localStorage.getItem('pdfhen.gstate');
+        history.replaceState(null, '', location.pathname + location.search);
+        localStorage.removeItem('pdfhen.gstate');
+        let after = null; try { after = JSON.parse(localStorage.getItem('pdfhen.gafter') || 'null'); } catch (e) { /* */ }
+        localStorage.removeItem('pdfhen.gafter');
+        if (!ok) { toast('ログインの確認ができませんでした。もう一度お試しください', 4000); return; }
+        if (hs.get('error')) { toast(hs.get('error') === 'access_denied' ? 'ドライブの使用が許可されませんでした' : 'ログインできませんでした', 4000); return; }
+        write({ at: hs.get('access_token'), exp: Date.now() + (+hs.get('expires_in') || 3600) * 1000 });
+        api.whoami();
+        (async () => {
+          if (after?.resume) { try { const st = await DB.get('state', 'cur'); if (st?.pages?.length) await resume(); } catch (e) { /* */ } }
+          if (after?.then === 'open' || after?.then === 'add') openDriveBrowser(after.then);
+          else if (after?.then === 'save') { openSave(); }
+          else toast('Googleドライブにログインしました');
+        })();
+      }
+      api.preload();
+    },
+  };
+  return api;
+})();
+
+const fmtSize = n => !n ? '' : n > 1048576 ? (n / 1048576).toFixed(1) + 'MB' : Math.max(1, Math.round(n / 1024)) + 'KB';
+const fmtDate = t => { try { const d = new Date(t); return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`; } catch (e) { return ''; } };
+const qEsc = s => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+const FOLDER = 'application/vnd.google-apps.folder';
+const myFolder = () => { try { return JSON.parse(localStorage.getItem('pdfhen.gfolder') || 'null'); } catch (e) { return null; } };
+
+function openAddChoice() {
+  sheet('ページを足す', (pan, close) => {
+    pan.classList.add('menu');
+    pan.append(
+      h('button', { class: 'btn', onclick: () => { close(); openFiles(true); } }, 'この端末のPDF・画像から'),
+      h('button', { class: 'btn', onclick: () => { close(); openDriveBrowser('add'); } }, 'Googleドライブから'));
+  });
+}
+
+// ログインが要る操作の入口。ログインしていなければ、押した時にログインする
+async function needDrive(then) {
+  if (G.token()) return true;
+  try { await G.login({ then, resume: S.pages.length > 0 }); return true; }
+  catch (e) { toast(e.message, 4000); return false; }
+}
+
+// mode: 'open'（開く）・'add'（後ろに足す）・'folder'（保存先を選ぶ。onPick に {id,name}）
+async function openDriveBrowser(mode, onPick) {
+  closeEditor(true);
+  if (!(await needDrive(mode === 'folder' ? 'save' : mode))) return;
+  const title = mode === 'folder' ? '保存するフォルダを選ぶ' : mode === 'add' ? 'Googleドライブから足す' : 'Googleドライブから開く';
+  sheet(title, (pan, close) => {
+    const tabs = h('div', { class: 'tabs2' });
+    const search = h('input', { type: 'text', placeholder: mode === 'folder' ? 'フォルダ名で探す' : 'ファイル名で探す', enterkeyhint: 'search' });
+    const crumb = h('div', { class: 'crumb' });
+    const listEl = h('div', { class: 'dlist' });
+    const foot = h('div', { class: 'row' });
+    const who = h('p', { class: 'hint' }, `ログイン中：${G.email() || 'Googleアカウント'}`);
+    pan.append(tabs, search, crumb, listEl, foot, who);
+    const picked = new Map(); // 開くで選んだファイル
+    let place = 'my', stack = [{ id: 'root', name: 'マイドライブ' }], loadTok = 0;
+    const T = mode === 'folder' ? [['my', 'マイドライブ'], ['shared', '共有アイテム']] : [['my', 'マイドライブ'], ['recent', '最近のPDF'], ['shared', '共有アイテム']];
+    const fav = myFolder();
+    const drawTabs = () => tabs.replaceChildren(...T.map(([k, l]) => h('button', { 'aria-selected': place === k, onclick: () => { place = k; search.value = ''; stack = k === 'my' ? [{ id: 'root', name: 'マイドライブ' }] : []; load(); } }, l)),
+      ...(fav && mode !== 'folder' ? [h('button', { onclick: () => { place = 'my'; search.value = ''; stack = [{ id: 'root', name: 'マイドライブ' }, { id: fav.id, name: fav.name }]; load(); } }, '★ ' + fav.name)] : []));
+    const typeQ = mode === 'folder' ? `mimeType='${FOLDER}'` : `(mimeType='${FOLDER}' or mimeType='application/pdf' or mimeType='image/jpeg' or mimeType='image/png')`;
+    const drawFoot = () => {
+      foot.replaceChildren();
+      if (mode === 'folder') {
+        const cur = stack[stack.length - 1];
+        if (cur) foot.append(h('button', { class: 'btn pri', style: 'flex:1', onclick: () => { close(); onPick({ id: cur.id, name: cur.name }); } }, `「${cur.name}」に保存する`));
+      } else {
+        const n = picked.size;
+        foot.append(h('button', { class: 'btn pri', style: 'flex:1', disabled: n ? null : '', onclick: () => openPicked() }, n ? `${n}個を${mode === 'add' ? '足す' : '開く'}` : 'ファイルをタップして選ぶ'));
+      }
+    };
+    const openPicked = async () => {
+      const items = [...picked.values()]; close();
+      busy('ドライブから読み込んでいます…');
+      const files = [], metas = [];
+      try {
+        for (const it of items) {
+          const blob = await G.download(it.id);
+          files.push(new File([blob], it.name, { type: it.mimeType }));
+          metas.push({ id: it.id, name: it.name, parent: it.parent?.id || (it.parents || [])[0] || null, parentName: it.parent?.name || '' });
+        }
+      } catch (e) { busy(); toast(e.message, 4000); return; }
+      busy();
+      await importFiles(files, mode === 'add' && S.pages.length > 0, metas);
+    };
+    const row = (it) => {
+      const isF = it.mimeType === FOLDER;
+      const sel = picked.has(it.id);
+      const el = h('button', { class: 'ditem' + (sel ? ' on' : ''), type: 'button' },
+        h('span', { class: 'dic' }, isF ? '📁' : it.mimeType === 'application/pdf' ? 'PDF' : '画像'),
+        h('span', { class: 'dnm' }, it.name, h('small', {}, isF ? '' : [fmtDate(it.modifiedTime), fmtSize(+it.size)].filter(Boolean).join('・'))),
+        isF ? h('span', { class: 'dgo' }, '›') : h('span', { class: 'dck' }, sel ? '✓' : ''));
+      el.onclick = () => {
+        if (isF) { search.value = ''; if (place !== 'my') { place = 'my'; stack = [{ id: 'root', name: 'マイドライブ' }]; } stack.push({ id: it.id, name: it.name }); load(); return; }
+        const parent = stack[stack.length - 1] || null;
+        if (picked.has(it.id)) picked.delete(it.id); else picked.set(it.id, { ...it, parent });
+        el.classList.toggle('on'); el.querySelector('.dck').textContent = picked.has(it.id) ? '✓' : '';
+        drawFoot();
+      };
+      return el;
+    };
+    const drawCrumb = () => {
+      crumb.replaceChildren(...stack.flatMap((c, i) => [i ? h('span', {}, ' › ') : null, h('button', { type: 'button', onclick: () => { stack = stack.slice(0, i + 1); load(); } }, c.name)]).filter(Boolean));
+      crumb.hidden = !stack.length;
+    };
+    async function load() {
+      const my = ++loadTok; drawTabs(); drawCrumb(); drawFoot();
+      listEl.replaceChildren(h('p', { class: 'hint' }, '読み込んでいます…'));
+      try {
+        let q, order = 'folder,name_natural';
+        const s = search.value.trim();
+        if (s) q = `name contains '${qEsc(s)}' and ${typeQ} and trashed=false`;
+        else if (place === 'recent') { q = `mimeType='application/pdf' and trashed=false`; order = 'modifiedTime desc'; }
+        else if (place === 'shared' && !stack.length) q = `sharedWithMe=true and ${typeQ} and trashed=false`;
+        else q = `'${qEsc(stack[stack.length - 1].id)}' in parents and ${typeQ} and trashed=false`;
+        const out = []; let page = '';
+        do { const j = await G.list(q, { order, page }); out.push(...(j.files || [])); page = j.nextPageToken || ''; } while (page && out.length < 1000 && place !== 'recent');
+        if (my !== loadTok) return;
+        listEl.replaceChildren(...(out.length ? out.slice(0, place === 'recent' ? 50 : 1000).map(row) : [h('p', { class: 'hint' }, mode === 'folder' ? 'この中にフォルダはありません。' : 'PDFやフォルダが見つかりません。')]));
+      } catch (e) {
+        if (my !== loadTok) return;
+        listEl.replaceChildren(...[h('p', { class: 'msg' }, e.message), e.auth ? h('button', { class: 'btn', onclick: async () => { if (await needDrive(mode === 'folder' ? 'save' : mode)) load(); } }, 'もう一度ログイン') : null].filter(Boolean));
+      }
+    }
+    let st = 0; search.oninput = () => { clearTimeout(st); st = setTimeout(load, 350); };
+    load();
+  });
+}
+
+// 保存の画面の「Googleドライブに保存」の欄
+function driveSaveUi(box, pages, getResult, fname, getName, setName) {
+  const whole = pages === S.pages;
+  const tgt = whole ? S.driveTarget : null;
+  let folder = (tgt && tgt.parent) ? { id: tgt.parent, name: tgt.parentName || '元のフォルダ' } : (myFolder() || { id: 'root', name: 'マイドライブ' });
+  const btn = h('button', { class: 'btn wide gbtn', disabled: '' }, 'Googleドライブに保存');
+  const fRow = h('div', { class: 'row' });
+  const modeNew = h('input', { type: 'radio', name: 'gmode', value: 'new' });
+  const modeOver = h('input', { type: 'radio', name: 'gmode', value: 'over' });
+  const modeBox = h('div', {}, h('label', { class: 'tg' }, modeOver, `上書きする（ドライブの「${tgt?.name || ''}」を新しくする。前の版はドライブの版の履歴に残ります）`), h('label', { class: 'tg' }, modeNew, '別の名前で新しく保存する'));
+  modeBox.hidden = !tgt;
+  (tgt ? modeOver : modeNew).checked = true;
+  const favCk = h('input', { type: 'checkbox' });
+  const msg = h('div', { class: 'hint' });
+  let ready = false, busyUp = false;
+  const draw = () => {
+    const over = tgt && modeOver.checked;
+    fRow.replaceChildren(...[h('span', { class: 'hint', style: 'flex:1' }, over ? `保存先：ドライブの「${tgt.name}」` : `保存先：📁 ${folder.name}`),
+      over ? null : h('button', { class: 'btn', type: 'button', onclick: () => openDriveBrowser('folder', f => { folder = f; draw(); reopenHint(); }) }, '保存先を変える')].filter(Boolean));
+    favCk.checked = myFolder()?.id === folder.id;
+    favLbl.hidden = !!over;
+    btn.textContent = over ? 'Googleドライブに上書き保存' : 'Googleドライブに保存';
+    btn.disabled = !ready || busyUp;
+  };
+  const favLbl = h('label', { class: 'tg' }, favCk, 'このフォルダをいつもの保存先にする');
+  favCk.onchange = () => { if (favCk.checked) localStorage.setItem('pdfhen.gfolder', JSON.stringify(folder)); else if (myFolder()?.id === folder.id) localStorage.removeItem('pdfhen.gfolder'); };
+  modeNew.onchange = modeOver.onchange = draw;
+  // フォルダを選ぶ画面は保存の画面の上に重なる。戻ったら知らせる
+  const reopenHint = () => { msg.className = 'hint'; msg.textContent = `保存先を「${folder.name}」にしました`; };
+  btn.onclick = async () => {
+    const r = getResult(); if (!r || busyUp) return;
+    if (!G.token()) { if (!(await needDrive('save'))) return; }
+    busyUp = true; draw(); msg.className = 'hint'; msg.textContent = 'ドライブに保存しています…';
+    try {
+      let f;
+      const over = tgt && modeOver.checked;
+      if (over) f = await G.overwrite(tgt.id, r.bytes);
+      else {
+        // 同じ名前のファイルがフォルダにある時は確かめる
+        const nm = fname();
+        const same = await G.list(`name='${qEsc(nm)}' and '${qEsc(folder.id)}' in parents and trashed=false and mimeType='application/pdf'`, { order: 'modifiedTime desc' });
+        if (same.files?.length && !confirm(`「${folder.name}」には同じ名前の「${nm}」がもうあります。別のファイルとしてもう1つ保存しますか？`)) { busyUp = false; draw(); msg.textContent = '保存をやめました。ファイル名を変えるか、上書きを選んでください'; return; }
+        f = await G.create(r.bytes, nm, folder.id);
+      }
+      S.driveTarget = { id: f.id, name: f.name, parent: over ? tgt.parent : folder.id, parentName: over ? tgt.parentName : folder.name };
+      if (whole) { S.name = baseName(f.name); $('ttl').textContent = S.name; }
+      changed();
+      msg.className = 'ok'; msg.textContent = over ? `ドライブの「${f.name}」を上書きしました` : `ドライブの「${folder.name}」に「${f.name}」を保存しました`;
+      toast('Googleドライブに保存しました');
+    } catch (e) {
+      msg.className = 'msg'; msg.textContent = e.message;
+    } finally { busyUp = false; draw(); }
+  };
+  box.append(h('div', { class: 'gsec' }, h('div', { class: 'gtt' }, 'Googleドライブ'), modeBox, fRow, favLbl, btn, msg,
+    G.token() ? null : h('p', { class: 'hint' }, '初めての時と、1時間ほどたった後は、押すとGoogleのログインが出ます。')));
+  draw();
+  return { ready(v) { ready = v; draw(); } };
+}
+
 // ───────── 続きから（この端末のブラウザの中に保存） ─────────
 const DB = {
   db: null,
@@ -1254,16 +1540,16 @@ async function persist() {
   if (!S.pages.length) return;
   try {
     const ids = [...new Set([...S.pages.map(p => p.doc), ...U.stack.flatMap(s => s.pages.map(p => p.doc))])];
-    for (const id of ids) { const d = S.docs[id]; if (d && !d.stored) { await DB.put('docs', id, { name: d.name, bytes: d.bytes }); d.stored = true; } }
-    await DB.put('state', 'cur', { pages: S.pages, forms: S.forms, name: S.name, at: Date.now(), ids: S.pages.map(p => p.doc).filter((v, i, a) => a.indexOf(v) === i) });
+    for (const id of ids) { const d = S.docs[id]; if (d && !d.stored) { await DB.put('docs', id, { name: d.name, bytes: d.bytes, drive: d.drive || null }); d.stored = true; } }
+    await DB.put('state', 'cur', { pages: S.pages, forms: S.forms, name: S.name, driveTarget: S.driveTarget || null, at: Date.now(), ids: S.pages.map(p => p.doc).filter((v, i, a) => a.indexOf(v) === i) });
   } catch (e) { console.warn('続きの保存に失敗', e); }
 }
 async function resume() {
   busy('前回の続きを開いています…');
   try {
     const st = await DB.get('state', 'cur'); if (!st) return;
-    for (const id of st.ids) { const d = await DB.get('docs', id); if (d) { await addDocBytes(d.bytes, d.name, id); S.docs[id].stored = true; } }
-    S.pages = st.pages.filter(p => S.docs[p.doc]); S.forms = st.forms || {}; S.name = st.name || 'PDF';
+    for (const id of st.ids) { const d = await DB.get('docs', id); if (d) { await addDocBytes(d.bytes, d.name, id); S.docs[id].stored = true; S.docs[id].drive = d.drive || null; } }
+    S.pages = st.pages.filter(p => S.docs[p.doc]); S.forms = st.forms || {}; S.name = st.name || 'PDF'; S.driveTarget = st.driveTarget || null;
     U.stack = []; U.redo = []; updUndo(); S.zoom = 1;
     showDocUI(); refresh();
   } catch (e) { toast('前回の続きを開けませんでした：' + e.message); }
@@ -1272,7 +1558,7 @@ async function resume() {
 async function closeDoc() {
   closeEditor(false);
   for (const d of Object.values(S.docs)) d.js?.destroy();
-  S.docs = {}; S.pages = []; S.forms = {}; S.sel = null; S.selPages.clear(); U.stack = []; U.redo = []; updUndo();
+  S.docs = {}; S.pages = []; S.forms = {}; S.sel = null; S.selPages.clear(); S.driveTarget = null; U.stack = []; U.redo = []; updUndo();
   for (const e of R.values()) { e.task?.cancel(); io.unobserve(e.div); } R.clear(); pagesEl.replaceChildren(); grid.replaceChildren(); thumbCache.clear();
   try { await DB.clear(); } catch (e) { /* */ }
   $('sResume').hidden = true;
@@ -1282,9 +1568,10 @@ async function closeDoc() {
 // ───────── メニュー・ボタン ─────────
 function openFiles(append) { const f = $('fileIn'); f.value = ''; f.onchange = () => importFiles(f.files, append); f.click(); }
 $('sOpen').onclick = () => openFiles(false);
+$('sDrive').onclick = () => openDriveBrowser('open');
 $('sBlank').onclick = async () => {
   const id = await addDocBytes(await makeBlankPdf(PDFLib), '白紙');
-  S.pages = [{ key: uid('p'), doc: id, idx: 0, rot: 0, objs: [] }]; S.forms = {}; S.name = '白紙'; S.zoom = 1;
+  S.pages = [{ key: uid('p'), doc: id, idx: 0, rot: 0, objs: [] }]; S.forms = {}; S.name = '白紙'; S.zoom = 1; S.driveTarget = null;
   U.stack = []; U.redo = []; updUndo(); showDocUI(); refresh(); changed();
 };
 $('sResume').onclick = resume;
@@ -1303,12 +1590,15 @@ $('bMenu').onclick = () => sheet('メニュー', (pan, close) => {
   pan.classList.add('menu');
   pan.append(
     h('button', { class: 'btn', onclick: () => { close(); openFiles(false); } }, has ? '別のPDFを開く（今のは閉じる）' : 'PDFを開く'),
+    h('button', { class: 'btn', onclick: () => { close(); openDriveBrowser('open'); } }, has ? 'Googleドライブから開く（今のは閉じる）' : 'Googleドライブから開く'),
+    has ? h('button', { class: 'btn', onclick: () => { close(); openDriveBrowser('add'); } }, 'Googleドライブから後ろに足す') : null,
+    G.token() ? h('button', { class: 'btn', onclick: () => { close(); G.logout(); toast('Googleドライブからログアウトしました'); } }, `Googleドライブからログアウト（${G.email() || 'ログイン中'}）`) : null,
     has ? h('button', { class: 'btn', onclick: () => { close(); openFiles(true); } }, 'PDF・画像を後ろに足す（結合）') : null,
     has ? h('button', { class: 'btn', onclick: () => { close(); openSave(); } }, '保存する') : null,
     has ? h('button', { class: 'btn', onclick: () => { close(); printPages(S.pages); } }, '印刷する') : null,
     has ? h('button', { class: 'btn', onclick: () => { close(); if (confirm('今のPDFを閉じますか？（保存していない書き込みは消えます）')) closeDoc(); } }, '閉じる') : null,
     h('label', { class: 'tg' }, pen, 'Apple Pencil・ペンだけで書く（指では画面を動かす）'),
-    h('p', { class: 'hint' }, 'ファイルはこの端末の中だけで処理し、どこにも送りません。書きかけの内容はこのブラウザに一時保存され、次に開いた時「前回の続き」から戻れます。'),
+    h('p', { class: 'hint' }, 'ファイルはこの端末の中だけで処理します（Googleドライブを使う時は、ご自分のドライブとだけやり取りします）。書きかけの内容はこのブラウザに一時保存され、次に開いた時「前回の続き」から戻れます。'),
     h('p', { class: 'hint' }, '使っている部品：PDF.js、pdf-lib、M PLUS 1p（フォント）、SortableJS、JSZip'),
   );
 });
@@ -1334,6 +1624,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden && S.p
 
 // ───────── はじめ ─────────
 renderTools(); renderProps(); viewClass(); showDocUI();
+G.init();
 (async () => {
   try {
     const st = await DB.get('state', 'cur');
@@ -1341,4 +1632,4 @@ renderTools(); renderProps(); viewClass(); showDocUI();
   } catch (e) { /* 使えないブラウザ */ }
 })();
 // 試験用
-window.__pdfapp = { S, R, printPages, printAsImages, importFiles, openSave, makeBytes, setTool, setMode, layoutView, undo, redo, U, persist };
+window.__pdfapp = { S, R, G, printPages, printAsImages, openDriveBrowser, importFiles, openSave, makeBytes, setTool, setMode, layoutView, undo, redo, U, persist };
