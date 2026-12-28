@@ -131,7 +131,7 @@ async function importFiles(files, append) {
 // ───────── 画面の切り替え ─────────
 function showDocUI() {
   const has = S.pages.length > 0;
-  $('start').hidden = has; $('seg').hidden = !has; $('bSave').hidden = !has;
+  $('start').hidden = has; $('seg').hidden = !has; $('bSave').hidden = !has; $('bPrint').hidden = !has;
   $('ttl').textContent = has ? S.name : 'PDF編集';
   setMode(has ? S.mode : 'edit');
   if (!has) { $('view').hidden = $('grid').hidden = $('tools').hidden = $('pbar').hidden = $('pinfo').hidden = $('zoomBox').hidden = true; }
@@ -1106,6 +1106,78 @@ function openSave(pages = S.pages, defName = S.name + '_編集') {
   });
 }
 
+// ───────── 印刷 ─────────
+// 書き込み・入力欄の記入を入れたPDFを作ってから印刷する。
+// パソコン（iPhone・iPad以外）：PDFのまま印刷（線がきれい）。だめな時とiPhone・iPadは、ページを絵にして印刷する。
+let printing = false;
+async function printPages(pages) {
+  if (printing || !pages.length) return;
+  closeEditor(true);
+  printing = true; busy('印刷の準備をしています…');
+  try {
+    const r = await makeBytes(pages, true);
+    if (!isIOS && await printPdfDirect(r.bytes)) return;
+    await printAsImages(r.bytes);
+  } catch (e) { console.error(e); toast('印刷の準備ができませんでした：' + (e.message || e), 4000); }
+  finally { busy(); printing = false; }
+}
+function printPdfDirect(bytes) {
+  return new Promise(ok => {
+    let done = false;
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+    const fr = document.createElement('iframe');
+    Object.assign(fr.style, { position: 'fixed', right: '0', bottom: '0', width: '1px', height: '1px', opacity: '0', border: '0' });
+    const fin = v => { if (done) return; done = true; ok(v); setTimeout(() => { fr.remove(); URL.revokeObjectURL(url); }, 60000); };
+    fr.onload = () => {
+      setTimeout(() => {
+        try { fr.contentWindow.focus(); fr.contentWindow.print(); fin(true); } catch (e) { fin(false); }
+      }, 400);
+    };
+    setTimeout(() => fin(false), 8000);
+    fr.src = url; document.body.append(fr);
+  });
+}
+async function printAsImages(bytes) {
+  const doc = await pdfjsLib.getDocument({ data: bytes, cMapUrl: './cmaps/', cMapPacked: true, wasmUrl: './wasm/', isEvalSupported: false }).promise;
+  const area = $('printArea'); area.replaceChildren();
+  const urls = [];
+  // 縦長・横長の多い方で用紙の向きを決め、合わないページは90度回して大きく印刷する
+  const sizes = [];
+  for (let i = 1; i <= doc.numPages; i++) { const v = (await doc.getPage(i)).getViewport({ scale: 1 }); sizes.push([v.width, v.height]); }
+  const land = sizes.filter(([w, hh]) => w > hh).length > sizes.length / 2;
+  let st = document.getElementById('printPageStyle');
+  if (!st) { st = document.createElement('style'); st.id = 'printPageStyle'; document.head.append(st); }
+  st.textContent = `@page{size:${land ? 'landscape' : 'portrait'};margin:8mm}`;
+  const maxPx = isIOS ? 4.5e6 : 9e6;
+  for (let i = 1; i <= doc.numPages; i++) {
+    busy(`印刷の準備をしています… ${i} / ${doc.numPages}`);
+    const pg = await doc.getPage(i);
+    const v1 = pg.getViewport({ scale: 1 });
+    const k = Math.min(200 / 72, Math.sqrt(maxPx / (v1.width * v1.height)));
+    const vp = pg.getViewport({ scale: k });
+    const c = document.createElement('canvas'); c.width = Math.floor(vp.width); c.height = Math.floor(vp.height);
+    const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
+    await pg.render({ canvas: c, canvasContext: x, viewport: vp }).promise;
+    let out = c;
+    if ((vp.width > vp.height) !== land) { // 向きが合わないページは回す
+      out = document.createElement('canvas'); out.width = c.height; out.height = c.width;
+      const y = out.getContext('2d'); y.translate(out.width, 0); y.rotate(Math.PI / 2); y.drawImage(c, 0, 0);
+      c.width = 0;
+    }
+    const blob = await new Promise(res => out.toBlob(res, 'image/jpeg', 0.92));
+    out.width = 0;
+    const u = URL.createObjectURL(blob); urls.push(u);
+    const im = new Image(); im.src = u; im.alt = '';
+    area.append(h('div', { class: 'pp' }, im));
+    try { await im.decode(); } catch (e) { /* */ }
+  }
+  doc.destroy();
+  busy();
+  const clean = () => { area.replaceChildren(); urls.forEach(u => URL.revokeObjectURL(u)); window.removeEventListener('afterprint', clean); };
+  window.addEventListener('afterprint', clean);
+  setTimeout(() => window.print(), 50);
+}
+
 function parseRanges(s, n) {
   const groups = [];
   for (const part of s.split(/[,、，\s]+/).filter(Boolean)) {
@@ -1218,6 +1290,7 @@ $('sBlank').onclick = async () => {
 $('sResume').onclick = resume;
 $('bUndo').onclick = undo; $('bRedo').onclick = redo;
 $('bSave').onclick = () => openSave();
+$('bPrint').onclick = () => printPages(S.pages);
 $('tEdit').onclick = () => setMode('edit');
 $('tPages').onclick = () => setMode('pages');
 $('ttl').onclick = () => { if (!S.pages.length) return; const n = prompt('ファイルの名前', S.name); if (n && n.trim()) { S.name = n.trim(); $('ttl').textContent = S.name; changed(); } };
@@ -1232,6 +1305,7 @@ $('bMenu').onclick = () => sheet('メニュー', (pan, close) => {
     h('button', { class: 'btn', onclick: () => { close(); openFiles(false); } }, has ? '別のPDFを開く（今のは閉じる）' : 'PDFを開く'),
     has ? h('button', { class: 'btn', onclick: () => { close(); openFiles(true); } }, 'PDF・画像を後ろに足す（結合）') : null,
     has ? h('button', { class: 'btn', onclick: () => { close(); openSave(); } }, '保存する') : null,
+    has ? h('button', { class: 'btn', onclick: () => { close(); printPages(S.pages); } }, '印刷する') : null,
     has ? h('button', { class: 'btn', onclick: () => { close(); if (confirm('今のPDFを閉じますか？（保存していない書き込みは消えます）')) closeDoc(); } }, '閉じる') : null,
     h('label', { class: 'tg' }, pen, 'Apple Pencil・ペンだけで書く（指では画面を動かす）'),
     h('p', { class: 'hint' }, 'ファイルはこの端末の中だけで処理し、どこにも送りません。書きかけの内容はこのブラウザに一時保存され、次に開いた時「前回の続き」から戻れます。'),
@@ -1243,6 +1317,7 @@ document.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !typing) { e.preventDefault(); e.shiftKey ? redo() : undo(); }
   else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y' && !typing) { e.preventDefault(); redo(); }
   else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && S.pages.length) { e.preventDefault(); openSave(); }
+  else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p' && S.pages.length) { e.preventDefault(); printPages(S.pages); }
   else if ((e.key === 'Delete' || e.key === 'Backspace') && !typing && S.sel) { e.preventDefault(); deleteSel(); }
   else if (e.key === 'Escape' && !typing) deselect();
 });
@@ -1266,4 +1341,4 @@ renderTools(); renderProps(); viewClass(); showDocUI();
   } catch (e) { /* 使えないブラウザ */ }
 })();
 // 試験用
-window.__pdfapp = { S, R, importFiles, openSave, makeBytes, setTool, setMode, layoutView, undo, redo, U, persist };
+window.__pdfapp = { S, R, printPages, printAsImages, importFiles, openSave, makeBytes, setTool, setMode, layoutView, undo, redo, U, persist };
